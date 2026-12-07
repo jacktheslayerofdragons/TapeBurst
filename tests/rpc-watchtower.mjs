@@ -1,0 +1,21 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {audit,execChallenge} from '../scripts/rpc-watchtower.mjs';
+const job=JSON.parse(readFileSync(new URL('../fixtures/watchtower-corrupt.json',import.meta.url)));
+const word=x=>BigInt(x).toString(16).padStart(64,'0'), rep=(x,n)=>'0x'+x.repeat(n), contract=rep('ab',20),sender=rep('cd',20), requestTx=rep('01',32),commitTx=rep('02',32),blockHash=rep('03',32);
+const sig=s=>'0x'+createHash('sha256').update(s).digest('hex').slice(0,8),eventTopic=s=>'0x'+createHash('sha256').update(s).digest('hex'); // synthetic selectors for mocked transport only
+const dyn=x=>word((x.length-2)/2)+x.slice(2).padEnd(Math.ceil((x.length-2)/64)*64,'0');
+const a={hash:requestTx,to:contract,from:sender,blockNumber:'0x10',blockHash,input:sig('request(bytes,uint8)')+word(64)+word(job.initial)+dyn(job.inputs)};
+const c={hash:commitTx,to:contract,from:sender,blockNumber:'0x10',blockHash,input:sig('commit(uint256,bytes)')+word(1)+word(64)+dyn(job.trace)};
+const receipt=(t,i,event)=>({transactionHash:t.hash,to:contract,status:'0x1',blockNumber:t.blockNumber,blockHash,transactionIndex:'0x'+i,logs:[{address:contract,topics:[eventTopic(event),'0x'+word(1)]}]});
+const ar=receipt(a,0,'Requested(uint256,address,bytes32,uint8,uint32)'),cr=receipt(c,1,'Committed(uint256,bytes32,uint8,uint64)');
+const state='0x'+sender.slice(2).padStart(64,'0')+job.inputHash.slice(2)+job.traceHash.slice(2)+word(1024)+word(1000)+word(job.initial)+word(BigInt('0x'+job.trace.slice(-4,-2)))+word(2);
+const rpc=async(m,p)=>{switch(m){case 'eth_chainId':return '0xc4';case 'eth_blockNumber':return '0x20';case 'eth_getBlockByNumber':return {hash:blockHash,timestamp:'0x20'};case 'eth_getTransactionByHash':return p[0]===requestTx?a:c;case 'eth_getTransactionReceipt':return p[0]===requestTx?ar:cr;case 'eth_call':return p[0].data.startsWith(sig('jobs(uint256)'))?state:'0x';default:throw Error(m)}};
+const options={rpc,sig,eventTopic,contract,requestTx,commitTx,id:'1'};
+const r=await audit(options);assert.equal(r.step,512);assert.equal(r.eligible,true);assert.equal(r.preflight,'passed');assert.equal(r.status,'challengeable');assert.ok(execChallenge(r.challenge.args,sig).startsWith(sig('challenge(uint256,uint32,bytes,bytes)')));
+await assert.rejects(audit({...options,rpc:async(m,p)=>m==='eth_chainId'?'0x1':rpc(m,p)}),/Wrong chain/);
+await assert.rejects(audit({...options,id:'2'}),/Wrong job/);
+await assert.rejects(audit({...options,rpc:async(m,p)=>m==='eth_getTransactionReceipt'?{...ar,status:'0x0'}:rpc(m,p)}),/Unsuccessful/);
+await assert.rejects(audit({...options,rpc:async(m,p)=>m==='eth_call'&&p[0].data.startsWith(sig('jobs(uint256)'))?state.replace(job.traceHash.slice(2),'00'.repeat(32)):rpc(m,p)}),/Commitment mismatch/);
+console.log('PASS RPC Watchtower mock: valid challenge, wrong chain/id, failed receipt, wrong digest');
